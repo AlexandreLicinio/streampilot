@@ -55,6 +55,11 @@ lookup = TemplateLookup(
 # --- Background poller for StreamHub data ---
 
 class BackgroundPoller:
+    PENDING_SNAPSHOT = json.dumps({
+        "ok": False, "payload": "Waiting for first poll",
+        "timestamp": None, "state": "pending"
+    }).encode("utf-8")
+
     def __init__(self, db_path: Path, interval: float = 2.0):
         self.db_path = Path(db_path)
         self.interval = float(interval)
@@ -62,6 +67,8 @@ class BackgroundPoller:
         self._thr = None
         self.last_cycle_at = 0
         self.last_error = None
+        self._snapshot_lock = threading.Lock()
+        self._snapshots = {}
         self.age_history = {}  # host -> deque[(ts, age_sec)]
         self.age_window_sec = 120
         self.slack_seen = {}          # host -> deque of log fingerprints
@@ -243,6 +250,20 @@ class BackgroundPoller:
                     f':white_check_mark: *{dev_name}* — {active_names} No more drops',
                     channel, username, color='good'); state['drops'] = False
 
+    def snapshot(self, row):
+        with self._snapshot_lock:
+            cached = self._snapshots.get(row[0])
+            return cached[1] if cached and cached[0] == tuple(row) else self.PENDING_SNAPSHOT
+
+    def _publish_snapshot(self, row, ok, payload):
+        response = json.dumps({
+            "ok": bool(ok), "payload": payload if ok else "Device unavailable",
+            "timestamp": int(time.time() * 1000),
+            "state": "available" if ok else "unavailable"
+        }).encode("utf-8")
+        with self._snapshot_lock:
+            self._snapshots[row[0]] = (tuple(row), response)
+
     def start(self):
         if self._thr and self._thr.is_alive():
             return
@@ -269,6 +290,11 @@ class BackgroundPoller:
                     cur = conn.execute("SELECT id,name,protocol,host,port,api_path,token FROM devices")
                     rows = cur.fetchall()
 
+                with self._snapshot_lock:
+                    self._snapshots = {
+                        row[0]: self._snapshots[row[0]]
+                        for row in rows if row[0] in self._snapshots
+                    }
                 for row in rows:
                     try:
                         did, name, protocol, host, port, api_path, token = row
@@ -280,6 +306,7 @@ class BackgroundPoller:
                             p = 8896
                         base = f"{protocol}://{host}:{p}"
                         ok, payload = fetch_streamhub(base, token or None, timeout=5)
+                        self._publish_snapshot(row, ok, payload)
                         # Always observe, even if not ok (logger can decide)
                         try:
                             device_id = (payload.get('characteristics') or {}).get('identifier') \
@@ -352,6 +379,7 @@ class BackgroundPoller:
                         except Exception as _ah_err:
                             cherrypy.log(f"[poller] age_history update error: {_ah_err}")
                     except Exception as dev_err:
+                        self._publish_snapshot(row, False, None)
                         cherrypy.log(f"[poller] device poll error: {dev_err}")
                     # Jitter per device to avoid synchronized bursts under load
                     time.sleep(min(0.02, self.interval * 0.1) * random.random())
@@ -2744,36 +2772,7 @@ class App:
             row = db.execute("SELECT id,name,protocol,host,port,api_path,token FROM devices WHERE id=?", (dev_id,)).fetchone()
         if not row:
             return b'{"ok": false, "error": "not found"}'
-        keys = ["id","name","protocol","host","port","api_path","token"]
-        d = dict(zip(keys, row))
-
-        # --- PATCH ports API par défaut StreamHub ---
-        # L’API StreamHub écoute sur 8893 (HTTP) et 8896 (HTTPS).
-        # Si l’utilisateur a mis 80/443 (ou 0), on force le port API attendu.
-        try:
-            p = int(d.get("port") or 0)
-        except Exception:
-            p = 0
-        if d.get("protocol") == "http"  and (p in (0, 80, 443)): p = 8893
-        if d.get("protocol") == "https" and (p in (0, 80, 443)): p = 8896
-        d["port"] = p
-        # --------------------------------------------
-
-        # Pour StreamHub “ancien probe”, on tape la racine + ?api_key=
-        base = f"{d['protocol']}://{d['host']}:{d['port']}"
-        ok, payload = fetch_streamhub(base, d.get("token") or None, timeout=5)
-        import json
-        
-        # Observe payload for live logging
-        try:
-            device_id = (payload.get('characteristics') or {}).get('identifier') \
-                or (payload.get('configuration') or {}).get('device', {}).get('Identifier') \
-                or str(d['id'])
-            device_host = d['host']
-            LOGGER.observe_payload(device_id, device_host, payload)
-        except Exception as _obs_err:
-            cherrypy.log(f"observe_payload error: {_obs_err}")
-        return json.dumps({"ok": ok, "payload": payload, "timestamp": int(time.time()*1000)}).encode("utf-8")
+        return POLLER.snapshot(row) if POLLER else BackgroundPoller.PENDING_SNAPSHOT
 
 
 

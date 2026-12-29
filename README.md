@@ -16,6 +16,13 @@ Ideal for mobile broadcast: cycle tours, marathons, triathlons, remote productio
 Raw data is provided by **Haivision StreamHub** via its REST API (HTTP/HTTPS). All network interfaces and GPS are monitored.
 AIRxxx and PROxxx series are the ones with GPS sensors.
 
+Dashboard `/data` requests read the latest snapshot from the existing background
+poller; they do not contact StreamHubs. Before the first collection, the dashboard
+shows a waiting state. Failed collection shows unavailable, and `timestamp`
+identifies the collection time rather than the browser request time. Each browser
+refresh waits for the preceding request to finish. Collection remains sequential,
+so an unreachable StreamHub can still delay other devices' snapshot updates.
+
 Also, it can provides powerfull pdf reports at the end of a live. The reports contains correlated logs from the StreamHub from each inputs in live to help you sharing the right information.
 
 ### What’s next for StreamPilot?
@@ -65,6 +72,22 @@ python3 -m venv --system-site-packages .
 ```bash
 bin/python -m pip install CherryPy Mako requests reportlab
 ```
+
+---
+
+## Tests
+
+After installing the app dependencies above, run these commands from the
+repository root. The browser polling test also requires Node.js, but no npm
+packages.
+
+```bash
+bin/python -m unittest discover -s tests -p 'test_data_cache.py' -v
+node tests/test_dashboard_polling.js
+```
+
+The Python tests use temporary SQLite databases and mocked StreamHub requests.
+Neither a running server nor a StreamHub is required.
 
 ---
 
