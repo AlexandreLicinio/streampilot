@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
@@ -27,9 +28,8 @@ INTERCOM_MAP = {0: "disabled", 1: "off", 2: "on", 3: "error"}
 INTERCOM_PROFILE_MAP = {0: "low", 1: "medium", 2: "high"}
 VIDEO_IFB_PRESET_MAP = {0: "off", 1: "on"}
 
-# --- Shared HTTP session (connection pooling + light retries)
-_HTTP = requests.Session()
-_HTTP.headers.update({"User-Agent": "StreamPilot/1.0"})
+# --- Per-thread HTTP sessions with a shared connection pool
+_LOCAL = threading.local()
 _POOL = int(os.getenv("SP_HTTP_POOL", "50"))  # total sockets per scheme
 _RETRY = Retry(
     total=2, backoff_factor=0.2,
@@ -37,8 +37,16 @@ _RETRY = Retry(
     allowed_methods=False  # retry on all idempotent-ish by our usage (GETs)
 )
 _ADAPTER = HTTPAdapter(pool_connections=_POOL, pool_maxsize=_POOL, max_retries=_RETRY)
-_HTTP.mount("http://", _ADAPTER)
-_HTTP.mount("https://", _ADAPTER)
+
+
+def _http_session():
+    if not hasattr(_LOCAL, "session"):
+        session = requests.Session()
+        session.headers.update({"User-Agent": "StreamPilot/1.0"})
+        session.mount("http://", _ADAPTER)
+        session.mount("https://", _ADAPTER)
+        _LOCAL.session = session
+    return _LOCAL.session
 
 
 # ===== Helpers
@@ -186,7 +194,7 @@ def fetch_streamhub(base_url: str, token: str | None = None, timeout: int = 5) -
     if not token:
         return False, "missing api_key token"
 
-    session = _HTTP
+    session = _http_session()
 
     # 1) Characteristics (nbChannel)
     ok0, data0, meta0 = _get_json_or_text(session, _full_url(base_url, "/", token), timeout=timeout)
@@ -509,7 +517,7 @@ def fetch_logs_structured(base_url: str, token: str | None = None,
         return False, []
     url = _full_url(base_url, "/logs", token)
     try:
-        r = _HTTP.get(
+        r = _http_session().get(
             url,
             headers={"Accept": "text/plain"},
             timeout=(2, timeout),

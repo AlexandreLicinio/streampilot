@@ -15,7 +15,6 @@ import json, html as _html
 import os, time, sqlite3, cherrypy
 import hashlib, secrets, functools
 import threading
-import random
 from collections import deque
 from typing import Optional
 from mako.lookup import TemplateLookup
@@ -69,6 +68,11 @@ class BackgroundPoller:
         self.last_error = None
         self._snapshot_lock = threading.Lock()
         self._snapshots = {}
+        self._devices = {}
+        self._due = {}
+        self._inflight = {}
+        self._max_workers = 4
+        self._generation = 0
         self.age_history = {}  # host -> deque[(ts, age_sec)]
         self.age_window_sec = 120
         self.slack_seen = {}          # host -> deque of log fingerprints
@@ -255,145 +259,181 @@ class BackgroundPoller:
             cached = self._snapshots.get(row[0])
             return cached[1] if cached and cached[0] == tuple(row) else self.PENDING_SNAPSHOT
 
-    def _publish_snapshot(self, row, ok, payload):
+    def _publish_snapshot(self, row, ok, payload, generation=None):
         response = json.dumps({
             "ok": bool(ok), "payload": payload if ok else "Device unavailable",
             "timestamp": int(time.time() * 1000),
             "state": "available" if ok else "unavailable"
         }).encode("utf-8")
         with self._snapshot_lock:
+            if generation is not None and (
+                self._stop.is_set() or generation != self._generation
+                or self._devices.get(row[0]) != tuple(row)
+            ):
+                return False
             self._snapshots[row[0]] = (tuple(row), response)
+            return True
 
     def start(self):
         if self._thr and self._thr.is_alive():
             return
-        self._stop.clear()
+        with self._snapshot_lock:
+            self._generation += 1
+            self._stop.clear()
         self._thr = threading.Thread(target=self._loop, name="StreamPilotBackgroundPoller", daemon=True)
         self._thr.start()
 
     def stop(self):
-        try:
-            self._stop.set()
-            if self._thr:
-                self._thr.join(timeout=2.0)
-        except Exception:
-            pass
+        self._stop.set()
+        if self._thr:
+            self._thr.join(timeout=2.0)
 
     def _loop(self):
+        next_read = 0.0
         while not self._stop.is_set():
-            self.last_cycle_at = time.time()
-            self.last_error = None
-            loop_start = time.time()
             try:
-                # Read configured devices and poll each one
-                with connect_db() as conn:
-                    cur = conn.execute("SELECT id,name,protocol,host,port,api_path,token FROM devices")
-                    rows = cur.fetchall()
-
-                with self._snapshot_lock:
-                    self._snapshots = {
-                        row[0]: self._snapshots[row[0]]
-                        for row in rows if row[0] in self._snapshots
-                    }
-                for row in rows:
-                    try:
-                        did, name, protocol, host, port, api_path, token = row
-                        # Normalize default ports for StreamHub API
-                        p = int(port or 0)
-                        if protocol == 'http' and (p in (0, 80, 443)):
-                            p = 8893
-                        if protocol == 'https' and (p in (0, 80, 443)):
-                            p = 8896
-                        base = f"{protocol}://{host}:{p}"
-                        ok, payload = fetch_streamhub(base, token or None, timeout=5)
-                        self._publish_snapshot(row, ok, payload)
-                        # Always observe, even if not ok (logger can decide)
-                        try:
-                            device_id = (payload.get('characteristics') or {}).get('identifier') \
-                                or (payload.get('configuration') or {}).get('device', {}).get('Identifier') \
-                                or str(did)
-                            device_host = host
-                            LOGGER.observe_payload(device_id, device_host, payload)
-                            # Persist input→output name mapping
-                            try:
-                                _persist_output_map(host, payload)
-                            except Exception as _ome:
-                                cherrypy.log(f'[output_map] persist error: {_ome}')
-                            # Fetch and persist StreamHub logs (plain text /logs endpoint)
-                            try:
-                                from collect.scripts.streamhub import fetch_logs_structured
-                                ok_logs, log_entries = fetch_logs_structured(base, token or None, timeout=5)
-                                if ok_logs and log_entries:
-                                    _persist_logs(host, log_entries)
-                                    try:
-                                        _sc = self._load_slack_cfg()
-                                        if _sc:
-                                            _ds = self._load_device_slack(did)
-                                            self._notify_new_logs(host, did, name or host, log_entries, _sc, _ds)
-                                    except Exception as _sle:
-                                        cherrypy.log(f'[slack] log notify: {_sle}')
-                            except Exception as _log_err:
-                                cherrypy.log(f"[poller] logs persist error: {_log_err}")
-                            # Slack threshold alerts
-                            try:
-                                _sc2 = self._load_slack_cfg()
-                                if _sc2 and ok:
-                                    _ds2 = self._load_device_slack(did)
-                                    self._notify_alerts(host, did, name or host, payload, _sc2, _ds2)
-                            except Exception as _sae:
-                                cherrypy.log(f'[slack] alert: {_sae}')
-                        except Exception as obs_err:
-                            cherrypy.log(f"[poller] observe_payload error: {obs_err}")
-                            # Slack poller error
-                            try:
-                                _sc3 = self._load_slack_cfg()
-                                if _sc3:
-                                    _ds3 = self._load_device_slack(did)
-                                    if _ds3.get('notify_poller_error') and not _ds3.get('notify_paused'):
-                                        _st = self.alert_state.setdefault(host, {})
-                                        if not _st.get('error'):
-                                            self._slack_post(_sc3[0], f':x: *{name or host}* StreamHub unreachable', _sc3[1], _sc3[2], color='danger')
-                                            _st['error'] = True
-                            except Exception: pass
-                        # Update age history for this host (based on last sample ts in DB)
-                        try:
-                            with connect_db() as db2:
-                                last_ts = db2.execute(
-                                    "SELECT MAX(ts) FROM live_sample WHERE session_id IN (SELECT id FROM live_session WHERE device_host=?)",
-                                    (host,)
-                                ).fetchone()[0]
-                            age_sec = None
-                            if last_ts:
-                                from datetime import datetime
-                                try:
-                                    _ts_str = str(last_ts)[:19].replace('T', ' ')
-                                    dt = datetime.strptime(_ts_str, '%Y-%m-%d %H:%M:%S')
-                                    age_sec = max(0, int((datetime.utcnow() - dt).total_seconds()))
-                                except Exception:
-                                    age_sec = None
-                            dq = self.age_history.get(host)
-                            if dq is None:
-                                dq = deque(maxlen=int(self.age_window_sec / max(self.interval, 1e-3)) + 5)
-                                self.age_history[host] = dq
-                            dq.append((time.time(), age_sec))
-                        except Exception as _ah_err:
-                            cherrypy.log(f"[poller] age_history update error: {_ah_err}")
-                    except Exception as dev_err:
-                        self._publish_snapshot(row, False, None)
-                        cherrypy.log(f"[poller] device poll error: {dev_err}")
-                    # Jitter per device to avoid synchronized bursts under load
-                    time.sleep(min(0.02, self.interval * 0.1) * random.random())
-
+                now = time.monotonic()
+                if now >= next_read:
+                    with connect_db() as conn:
+                        rows = conn.execute(
+                            "SELECT id,name,protocol,host,port,api_path,token FROM devices"
+                        ).fetchall()
+                    with self._snapshot_lock:
+                        devices = {row[0]: tuple(row) for row in rows}
+                        self._snapshots = {
+                            did: cached for did, cached in self._snapshots.items()
+                            if devices.get(did) == cached[0]
+                        }
+                        self._due = {
+                            did: self._due.get(did, 0)
+                            if self._devices.get(did) == row else 0
+                            for did, row in devices.items()
+                        }
+                        self._devices = devices
+                    self.last_cycle_at = time.time()
+                    self.last_error = None
+                    next_read = now + self.interval
+                self._schedule()
             except Exception as e:
                 self.last_error = str(e)
                 cherrypy.log(f"[poller] loop error: {e}")
-            finally:
-                # Sleep the remaining time of the interval (wall-clock), or a minimal breather if overrun
-                sleep_left = self.interval - (time.time() - loop_start)
-                if sleep_left > 0:
-                    time.sleep(sleep_left)
-                else:
-                    time.sleep(0.05)
+                next_read = time.monotonic() + self.interval
+            self._stop.wait(min(0.05, self.interval))
+
+    def _schedule(self):
+        now = time.monotonic()
+        with self._snapshot_lock:
+            for did, (row, worker) in list(self._inflight.items()):
+                if not worker.is_alive():
+                    del self._inflight[did]
+                    if self._devices.get(did) == row:
+                        self._due[did] = now + self.interval
+            busy_hosts = {row[3] for row, _ in self._inflight.values()}
+            for did in sorted(self._devices, key=lambda key: self._due[key]):
+                row = self._devices[did]
+                if self._stop.is_set() or len(self._inflight) >= self._max_workers:
+                    break
+                if did in self._inflight or row[3] in busy_hosts or self._due[did] > now:
+                    continue
+                worker = threading.Thread(
+                    target=self._poll_device, args=(row, self._generation),
+                    name=f"StreamHubPoll-{did}", daemon=True,
+                )
+                self._inflight[did] = (row, worker)
+                try:
+                    worker.start()
+                except Exception:
+                    del self._inflight[did]
+                    raise
+                busy_hosts.add(row[3])
+
+    def _poll_device(self, row, generation):
+        try:
+            did, name, protocol, host, port, api_path, token = row
+            # Normalize default ports for StreamHub API
+            p = int(port or 0)
+            if protocol == 'http' and (p in (0, 80, 443)):
+                p = 8893
+            if protocol == 'https' and (p in (0, 80, 443)):
+                p = 8896
+            base = f"{protocol}://{host}:{p}"
+            ok, payload = fetch_streamhub(base, token or None, timeout=5)
+            if not self._publish_snapshot(row, ok, payload, generation=generation):
+                return
+            # Always observe, even if not ok (logger can decide)
+            try:
+                device_id = (payload.get('characteristics') or {}).get('identifier') \
+                    or (payload.get('configuration') or {}).get('device', {}).get('Identifier') \
+                    or str(did)
+                device_host = host
+                LOGGER.observe_payload(device_id, device_host, payload)
+                # Persist input→output name mapping
+                try:
+                    _persist_output_map(host, payload)
+                except Exception as _ome:
+                    cherrypy.log(f'[output_map] persist error: {_ome}')
+                # Fetch and persist StreamHub logs (plain text /logs endpoint)
+                try:
+                    from collect.scripts.streamhub import fetch_logs_structured
+                    ok_logs, log_entries = fetch_logs_structured(base, token or None, timeout=5)
+                    if ok_logs and log_entries:
+                        _persist_logs(host, log_entries)
+                        try:
+                            _sc = self._load_slack_cfg()
+                            if _sc:
+                                _ds = self._load_device_slack(did)
+                                self._notify_new_logs(host, did, name or host, log_entries, _sc, _ds)
+                        except Exception as _sle:
+                            cherrypy.log(f'[slack] log notify: {_sle}')
+                except Exception as _log_err:
+                    cherrypy.log(f"[poller] logs persist error: {_log_err}")
+                # Slack threshold alerts
+                try:
+                    _sc2 = self._load_slack_cfg()
+                    if _sc2 and ok:
+                        _ds2 = self._load_device_slack(did)
+                        self._notify_alerts(host, did, name or host, payload, _sc2, _ds2)
+                except Exception as _sae:
+                    cherrypy.log(f'[slack] alert: {_sae}')
+            except Exception as obs_err:
+                cherrypy.log(f"[poller] observe_payload error: {obs_err}")
+                # Slack poller error
+                try:
+                    _sc3 = self._load_slack_cfg()
+                    if _sc3:
+                        _ds3 = self._load_device_slack(did)
+                        if _ds3.get('notify_poller_error') and not _ds3.get('notify_paused'):
+                            _st = self.alert_state.setdefault(host, {})
+                            if not _st.get('error'):
+                                self._slack_post(_sc3[0], f':x: *{name or host}* StreamHub unreachable', _sc3[1], _sc3[2], color='danger')
+                                _st['error'] = True
+                except Exception: pass
+            # Update age history for this host (based on last sample ts in DB)
+            try:
+                with connect_db() as db2:
+                    last_ts = db2.execute(
+                        "SELECT MAX(ts) FROM live_sample WHERE session_id IN (SELECT id FROM live_session WHERE device_host=?)",
+                        (host,)
+                    ).fetchone()[0]
+                age_sec = None
+                if last_ts:
+                    from datetime import datetime
+                    try:
+                        _ts_str = str(last_ts)[:19].replace('T', ' ')
+                        dt = datetime.strptime(_ts_str, '%Y-%m-%d %H:%M:%S')
+                        age_sec = max(0, int((datetime.utcnow() - dt).total_seconds()))
+                    except Exception:
+                        age_sec = None
+                dq = self.age_history.get(host)
+                if dq is None:
+                    dq = deque(maxlen=int(self.age_window_sec / max(self.interval, 1e-3)) + 5)
+                    self.age_history[host] = dq
+                dq.append((time.time(), age_sec))
+            except Exception as _ah_err:
+                cherrypy.log(f"[poller] age_history update error: {_ah_err}")
+        except Exception as dev_err:
+            self._publish_snapshot(row, False, None, generation=generation)
+            cherrypy.log(f"[poller] device poll error: {dev_err}")
 
 
 # --- One-time DB indexes (idempotent) ---
